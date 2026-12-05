@@ -10,6 +10,8 @@ import {
   FileText,
   FileType2,
   StickyNote,
+  FolderOpen,
+  ExternalLink,
   Image as ImageIcon,
   ZoomIn,
   ZoomOut,
@@ -100,6 +102,7 @@ const BoardMediaLayer = forwardRef(function BoardMediaLayer(
     onCommitSync,
     onRemoveItem,
     onPdfPageChange,
+    onOpenFolderFile,
     onPanStateChange,
   },
   ref
@@ -397,11 +400,12 @@ const BoardMediaLayer = forwardRef(function BoardMediaLayer(
         const origRight = action.origX + action.origW;
         const origBottom = action.origY + action.origH;
 
-        if (action.itemKind === "doc" || action.itemKind === "note") {
-          // Word / Text / Sticky Note cards reflow text cleanly, so free width & height stay flexible
+        if (action.itemKind === "doc" || action.itemKind === "note" || action.itemKind === "folder") {
+          // Word / Text / Folder / Sticky Note cards reflow text/files cleanly, so free width & height stay flexible
           const isNote = action.itemKind === "note";
-          const minW = isNote ? 150 : 200;
-          const minH = isNote ? 110 : 140;
+          const isFolder = action.itemKind === "folder";
+          const minW = isFolder ? 240 : isNote ? 150 : 200;
+          const minH = isFolder ? 180 : isNote ? 110 : 140;
           let nextX = action.origX;
           let nextY = action.origY;
           let nextW = action.origW;
@@ -561,12 +565,15 @@ const BoardMediaLayer = forwardRef(function BoardMediaLayer(
         const zoom = item.contentZoom || 1;
         const isPanningThis = activePanId === item.id;
         const isNote = item.kind === "note";
+        const isFolder = item.kind === "folder";
         const isEditingThisNote = isNote && editingNoteId === item.id;
         const KindIcon =
           item.kind === "pdf"
             ? FileText
             : item.kind === "doc"
             ? FileType2
+            : isFolder
+            ? FolderOpen
             : isNote
             ? StickyNote
             : ImageIcon;
@@ -616,7 +623,7 @@ const BoardMediaLayer = forwardRef(function BoardMediaLayer(
                   ? "cursor-text"
                   : isPanningThis
                   ? "cursor-grabbing"
-                  : item.kind === "doc"
+                  : item.kind === "doc" || item.kind === "folder"
                   ? "cursor-default"
                   : "cursor-grab"
                 : ""
@@ -845,6 +852,146 @@ const BoardMediaLayer = forwardRef(function BoardMediaLayer(
                 </div>
               </div>
             )}
+
+            {item.kind === "folder" && (() => {
+              const folderFiles = Array.isArray(item.files) ? item.files : [];
+              return (
+                <div className="h-full w-full rounded-xl bg-white flex flex-col overflow-hidden">
+                  <div
+                    onMouseDown={(e) => {
+                      if (isInteractive) startHandleDrag(e, item, "move");
+                    }}
+                    onTouchStart={(e) => {
+                      if (isInteractive) startHandleDrag(e, item, "move");
+                    }}
+                    className={`flex items-center justify-between gap-2 border-b border-amber-200/80 bg-amber-50/90 px-3 py-2 shrink-0 ${
+                      isInteractive ? "cursor-grab active:cursor-grabbing touch-none" : ""
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <FolderOpen className="h-4 w-4 text-amber-600 shrink-0" />
+                      <span className="truncate text-xs font-bold text-slate-900" title={item.title}>
+                        {item.title}
+                      </span>
+                    </div>
+                    <span className="shrink-0 rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-800">
+                      {folderFiles.length} {folderFiles.length === 1 ? "file" : "files"}
+                    </span>
+                  </div>
+
+                  <div
+                    ref={(el) => {
+                      scrollRefs.current[item.id] = el;
+                    }}
+                    onMouseDown={(e) => {
+                      if (isInteractive) e.stopPropagation();
+                    }}
+                    onTouchStart={(e) => {
+                      if (isInteractive) e.stopPropagation();
+                    }}
+                    onScroll={(e) => {
+                      onUpdateItem(item.id, {
+                        scrollY: Math.round(e.currentTarget.scrollTop),
+                      });
+                    }}
+                    className="flex-1 overflow-y-auto p-2 space-y-1.5 bg-white"
+                  >
+                    {folderFiles.map((entry) => {
+                      const folderFileKey = `${item.id}:${entry.id}`;
+                      const isAlreadyOnBoard = (items || []).some(
+                        (boardIt) => boardIt.folderFileKey === folderFileKey
+                      );
+                      const EntryIcon =
+                        entry.kind === "pdf"
+                          ? FileText
+                          : entry.kind === "image"
+                          ? ImageIcon
+                          : FileType2;
+
+                      return (
+                        <button
+                          key={entry.id}
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onOpenFolderFile?.(item, entry);
+                          }}
+                          style={{ fontSize: `${Math.max(11, Math.round(12 * zoom))}px` }}
+                          className={`w-full flex items-center justify-between gap-2 rounded-lg border px-2 py-1.5 text-left transition ${
+                            isInteractive ? "cursor-pointer" : ""
+                          } ${
+                            isAlreadyOnBoard
+                              ? "border-emerald-200 bg-emerald-50/70 text-emerald-950 hover:bg-emerald-50"
+                              : "border-slate-200/80 bg-slate-50/60 text-slate-800 hover:border-indigo-300 hover:bg-indigo-50/60"
+                          }`}
+                          title={
+                            isAlreadyOnBoard
+                              ? `Focus "${entry.relativePath || entry.name}" on board`
+                              : `Open "${entry.relativePath || entry.name}" on everyone's screen`
+                          }
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            {entry.kind === "image" && entry.src ? (
+                              <img
+                                src={entry.src}
+                                alt={entry.name}
+                                draggable={false}
+                                className="h-8 w-8 rounded border border-slate-200 object-cover shrink-0 bg-white"
+                              />
+                            ) : (
+                              <span className="flex h-8 w-8 items-center justify-center rounded border border-slate-200 bg-white shrink-0">
+                                <EntryIcon
+                                  className={`h-4 w-4 ${
+                                    entry.kind === "pdf" ? "text-rose-600" : "text-indigo-600"
+                                  }`}
+                                />
+                              </span>
+                            )}
+                            <div className="min-w-0">
+                              <p className="truncate font-semibold text-slate-800">
+                                {entry.name}
+                              </p>
+                              {entry.relativePath && entry.relativePath !== entry.name && (
+                                <p className="truncate text-[10px] text-slate-400">
+                                  {entry.relativePath}
+                                </p>
+                              )}
+                            </div>
+                          </div>
+
+                          <span
+                            className={`inline-flex items-center gap-1 shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-semibold ${
+                              isAlreadyOnBoard
+                                ? "bg-emerald-100 text-emerald-700"
+                                : "bg-white text-indigo-600 border border-indigo-200"
+                            }`}
+                          >
+                            <ExternalLink className="h-2.5 w-2.5" />
+                            <span>{isAlreadyOnBoard ? "Opened" : "Open"}</span>
+                          </span>
+                        </button>
+                      );
+                    })}
+
+                    {(item.skippedUnsupported > 0 || item.skippedOverflow > 0) && (
+                      <p className="px-1 pt-1 text-[10px] text-slate-400">
+                        {item.skippedOverflow > 0
+                          ? `Showing first ${folderFiles.length} files (${item.skippedOverflow} extra omitted). `
+                          : ""}
+                        {item.skippedUnsupported > 0
+                          ? `${item.skippedUnsupported} unsupported file(s) skipped.`
+                          : ""}
+                      </p>
+                    )}
+                  </div>
+                  {!isInteractive && (
+                    <div className="border-t border-slate-100 bg-slate-50 px-2.5 py-1 text-[10px] font-medium text-slate-500 shrink-0">
+                      Click &ldquo;Browse Files&rdquo; above (or press M) to open files
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
 
             {item.kind === "note" && (
               <div

@@ -152,6 +152,56 @@ async function renderCompositeCanvas(drawingCanvas, boardItems = []) {
       }
 
       ctx.restore();
+    } else if (item.kind === "folder") {
+      ctx.save();
+      ctx.fillStyle = "#ffffff";
+      ctx.strokeStyle = "#cbd5e1";
+      ctx.lineWidth = 1;
+      ctx.fillRect(item.x, item.y, item.width, item.height);
+      ctx.strokeRect(item.x, item.y, item.width, item.height);
+
+      ctx.fillStyle = "#fffbeb";
+      ctx.fillRect(item.x, item.y, item.width, 34);
+      ctx.strokeStyle = "#fde68a";
+      ctx.beginPath();
+      ctx.moveTo(item.x, item.y + 34);
+      ctx.lineTo(item.x + item.width, item.y + 34);
+      ctx.stroke();
+
+      const folderFiles = Array.isArray(item.files) ? item.files : [];
+      ctx.fillStyle = "#92400e";
+      ctx.font = "700 12px Inter, system-ui, sans-serif";
+      ctx.textBaseline = "middle";
+      ctx.fillText(
+        `${item.title || "Shared Folder"} (${folderFiles.length})`,
+        item.x + 12,
+        item.y + 17,
+        item.width - 24
+      );
+
+      ctx.beginPath();
+      ctx.rect(item.x + 8, item.y + 38, item.width - 16, item.height - 46);
+      ctx.clip();
+
+      const fontSize = Math.round(12 * (item.contentZoom || 1));
+      ctx.font = `500 ${fontSize}px Inter, system-ui, sans-serif`;
+      ctx.fillStyle = "#334155";
+      ctx.textBaseline = "top";
+      let rowY = item.y + 44 - (item.scrollY || 0);
+      for (const entry of folderFiles) {
+        if (rowY > item.y + item.height - 12) break;
+        if (rowY + 22 >= item.y + 36) {
+          ctx.fillText(
+            `[${(entry.kind || "file").toUpperCase()}] ${entry.relativePath || entry.name || "File"}`,
+            item.x + 12,
+            rowY,
+            Math.max(40, item.width - 24)
+          );
+        }
+        rowY += Math.round(fontSize * 1.9);
+      }
+
+      ctx.restore();
     } else if (item.kind === "note") {
       ctx.save();
       ctx.shadowColor = "rgba(15, 23, 42, 0.14)";

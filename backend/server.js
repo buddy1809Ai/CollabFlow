@@ -39,7 +39,7 @@ const io = new Server(server, {
     origin: allowedOrigins,
     methods: ["GET", "POST"],
   },
-  maxHttpBufferSize: 1e7, // 10MB buffer for canvas snapshot payloads on undo/redo & image imports
+  maxHttpBufferSize: 5e7, // 50MB buffer for compressed multi-image, folder & PDF board sync payloads
 });
 
 // 5. Test API Endpoint (Health check)
@@ -276,8 +276,149 @@ Schema: {"title":"Short title","elements":[{"type":"rect","startX":120,"startY":
   }
 });
 
-// Track active presenter ("Explain Mode") per room so late joiners enter Watch Mode cleanly
+// Track active presenter ("Explain Mode") & full room board state so late joiners and reconnects sync immediately
 const roomExplainers = new Map(); // roomId -> { userId, username }
+const roomStates = new Map(); // roomId -> { hasState, boardItems, canvasBaseImage, canvasOps, assets, cleanupTimer }
+
+const MAX_CANVAS_OPS = 8000;
+const MAX_ASSETS_PER_ROOM = 100;
+const ROOM_IDLE_TTL_MS = 15 * 60 * 1000;
+
+function computeAssetKey(value) {
+  if (typeof value !== "string" || value.length === 0) return null;
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b1;
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= c + (i & 255);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `${value.length}-${(h1 >>> 0).toString(36)}-${(h2 >>> 0).toString(36)}`;
+}
+
+function getOrCreateRoomState(roomId) {
+  if (!roomId) return null;
+  let state = roomStates.get(roomId);
+  if (!state) {
+    state = {
+      hasState: false,
+      boardItems: [],
+      canvasBaseImage: null,
+      canvasOps: [],
+      assets: new Map(),
+      cleanupTimer: null,
+    };
+    roomStates.set(roomId, state);
+  } else if (state.cleanupTimer) {
+    clearTimeout(state.cleanupTimer);
+    state.cleanupTimer = null;
+  }
+  return state;
+}
+
+function scheduleRoomCleanupIfEmpty(roomId) {
+  if (!roomId) return;
+  const room = io.sockets.adapter.rooms.get(roomId);
+  if (room && room.size > 0) return;
+
+  const state = roomStates.get(roomId);
+  if (!state || state.cleanupTimer) return;
+
+  state.cleanupTimer = setTimeout(() => {
+    const activeRoom = io.sockets.adapter.rooms.get(roomId);
+    if (!activeRoom || activeRoom.size === 0) {
+      roomStates.delete(roomId);
+      roomExplainers.delete(roomId);
+    }
+  }, ROOM_IDLE_TTL_MS);
+  if (typeof state.cleanupTimer.unref === "function") {
+    state.cleanupTimer.unref();
+  }
+}
+
+function cacheRoomAsset(roomState, src) {
+  const key = computeAssetKey(src);
+  if (!key) return null;
+  if (roomState.assets.has(key)) {
+    roomState.assets.delete(key);
+  }
+  roomState.assets.set(key, src);
+  while (roomState.assets.size > MAX_ASSETS_PER_ROOM) {
+    const oldestKey = roomState.assets.keys().next().value;
+    roomState.assets.delete(oldestKey);
+  }
+  return key;
+}
+
+function resolvePayloadAsset(roomState, obj) {
+  if (!obj || typeof obj !== "object") return { value: obj, missing: false };
+  const next = { ...obj };
+  if (typeof next.src === "string" && next.src.length > 0) {
+    if (next.src.length > 2048) {
+      cacheRoomAsset(roomState, next.src);
+    }
+    delete next.srcRef;
+    return { value: next, missing: false };
+  }
+  if (typeof next.srcRef === "string" && next.srcRef.length > 0) {
+    const cached = roomState.assets.get(next.srcRef);
+    if (!cached) {
+      return { value: next, missing: true };
+    }
+    // Refresh LRU order
+    roomState.assets.delete(next.srcRef);
+    roomState.assets.set(next.srcRef, cached);
+    next.src = cached;
+    delete next.srcRef;
+    return { value: next, missing: false };
+  }
+  delete next.srcRef;
+  return { value: next, missing: false };
+}
+
+function ingestAndHydrateBoardItems(roomState, incomingItems) {
+  const rawList = Array.isArray(incomingItems) ? incomingItems : [];
+  const hydrated = [];
+  let missingRefs = false;
+
+  for (const rawItem of rawList) {
+    const topRes = resolvePayloadAsset(roomState, rawItem);
+    if (topRes.missing) missingRefs = true;
+    const item = topRes.value;
+
+    if (item && Array.isArray(item.files)) {
+      const hydratedFiles = [];
+      for (const f of item.files) {
+        const fRes = resolvePayloadAsset(roomState, f);
+        if (fRes.missing) missingRefs = true;
+        hydratedFiles.push(fRes.value);
+      }
+      item.files = hydratedFiles;
+    }
+
+    hydrated.push(item);
+  }
+
+  if (missingRefs) {
+    return { missingRefs: true, items: [] };
+  }
+
+  roomState.boardItems = hydrated;
+  roomState.hasState = true;
+  return { missingRefs: false, items: hydrated };
+}
+
+function recordCanvasOp(roomId, kind, opData) {
+  const roomState = getOrCreateRoomState(roomId);
+  if (!roomState || !opData) return;
+  roomState.canvasOps.push({ kind, data: opData });
+  if (roomState.canvasOps.length > MAX_CANVAS_OPS) {
+    roomState.canvasOps.splice(0, roomState.canvasOps.length - MAX_CANVAS_OPS);
+  }
+  roomState.hasState = true;
+}
 
 function clearExplainerIfOwner(socketId, roomId) {
   if (!roomId || !socketId) return;
@@ -297,25 +438,39 @@ io.on("connection", (socket) => {
 
   // EVENT 1: User joins a specific whiteboard room
   socket.on("join-room", (roomId) => {
+    if (!roomId || typeof roomId !== "string") return;
+
     // If client was previously in a different room, clean up old room presence
     if (currentRoomId && currentRoomId !== roomId) {
-      clearExplainerIfOwner(socket.id, currentRoomId);
-      socket.leave(currentRoomId);
+      const previousRoomId = currentRoomId;
+      clearExplainerIfOwner(socket.id, previousRoomId);
+      socket.leave(previousRoomId);
       // Notify old room to remove this client's remote cursor
-      socket.to(currentRoomId).emit("cursor-leave", { userId: socket.id });
-      broadcastRoomUserCount(currentRoomId);
-      console.log(`Client ${socket.id} left room: ${currentRoomId}`);
+      socket.to(previousRoomId).emit("cursor-leave", { userId: socket.id });
+      broadcastRoomUserCount(previousRoomId);
+      scheduleRoomCleanupIfEmpty(previousRoomId);
+      console.log(`Client ${socket.id} left room: ${previousRoomId}`);
     }
 
     currentRoomId = roomId;
     socket.join(roomId);
     console.log(`Client ${socket.id} joined room: ${roomId}`);
 
+    const roomState = getOrCreateRoomState(roomId);
+
     // Broadcast updated occupant count to everyone inside this room
     broadcastRoomUserCount(roomId);
     // Sync current Explainer Mode status immediately to newly joined user
     socket.emit("explainer-updated", {
       explainer: roomExplainers.get(roomId) || null,
+    });
+    // Sync existing room drawings, images, folders, PDFs, docs, and notes to the joining user
+    socket.emit("room-state", {
+      roomId,
+      hasState: Boolean(roomState?.hasState),
+      boardItems: roomState?.boardItems || [],
+      canvasBaseImage: roomState?.canvasBaseImage || null,
+      canvasOps: roomState?.canvasOps || [],
     });
   });
 
@@ -373,39 +528,43 @@ io.on("connection", (socket) => {
 
   // EVENT 4: Drawing line event (Scoped strictly to the current room)
   socket.on("draw-line", (data) => {
-    const targetRoom = data.roomId || currentRoomId;
+    const targetRoom = (data && data.roomId) || currentRoomId;
     if (targetRoom) {
+      recordCanvasOp(targetRoom, "line", data);
       socket.to(targetRoom).emit("draw-line", data);
     }
   });
 
   // EVENT 5: Drawing geometric shape event (Phase 8: Scoped strictly to current room)
   socket.on("draw-shape", (data) => {
-    const targetRoom = data.roomId || currentRoomId;
+    const targetRoom = (data && data.roomId) || currentRoomId;
     if (targetRoom) {
+      recordCanvasOp(targetRoom, "shape", data);
       socket.to(targetRoom).emit("draw-shape", data);
     }
   });
 
   // EVENT 5B: Drawing typed text on canvas (Scoped strictly to current room)
   socket.on("draw-text", (data) => {
-    const targetRoom = data.roomId || currentRoomId;
+    const targetRoom = (data && data.roomId) || currentRoomId;
     if (targetRoom) {
+      recordCanvasOp(targetRoom, "text", data);
       socket.to(targetRoom).emit("draw-text", data);
     }
   });
 
   // EVENT 5C: Pinning a live sticky note on canvas (Scoped strictly to current room)
   socket.on("draw-note", (data) => {
-    const targetRoom = data.roomId || currentRoomId;
+    const targetRoom = (data && data.roomId) || currentRoomId;
     if (targetRoom) {
+      recordCanvasOp(targetRoom, "note", data);
       socket.to(targetRoom).emit("draw-note", data);
     }
   });
 
   // EVENT 5D: Live ephemeral laser pointer trail (Scoped strictly to current room)
   socket.on("laser-move", (data) => {
-    const targetRoom = data.roomId || currentRoomId;
+    const targetRoom = (data && data.roomId) || currentRoomId;
     if (targetRoom) {
       socket.to(targetRoom).emit("laser-move", {
         ...data,
@@ -417,25 +576,49 @@ io.on("connection", (socket) => {
   // EVENT 6: Full canvas state sync on Undo / Redo & Image Import
   // Transmits the restored board snapshot to peers in the same room
   socket.on("sync-canvas-state", (data) => {
-    const targetRoom = data.roomId || currentRoomId;
+    const targetRoom = (data && data.roomId) || currentRoomId;
     if (targetRoom) {
-      socket.to(targetRoom).emit("sync-canvas-state", data);
+      const roomState = getOrCreateRoomState(targetRoom);
+      if (roomState) {
+        roomState.canvasBaseImage = data?.imageBase64 || null;
+        roomState.canvasOps = [];
+        roomState.hasState = true;
+      }
+      socket.to(targetRoom).emit("sync-canvas-state", {
+        roomId: targetRoom,
+        imageBase64: data?.imageBase64,
+      });
     }
   });
 
-  // EVENT 6B: Sync movable/resizable/deletable board media items (PDF slides, Images, Word/Code Docs)
+  // EVENT 6B: Sync movable/resizable/deletable board media items (PDF slides, Images, Folders, Word/Code Docs)
   socket.on("sync-board-items", (data) => {
-    const targetRoom = data.roomId || currentRoomId;
-    if (targetRoom) {
-      socket.to(targetRoom).emit("sync-board-items", { items: data.items || [] });
+    const targetRoom = (data && data.roomId) || currentRoomId;
+    if (!targetRoom) return;
+    const roomState = getOrCreateRoomState(targetRoom);
+    const result = ingestAndHydrateBoardItems(roomState, data?.items || []);
+    if (result.missingRefs) {
+      socket.emit("request-full-board-items", { roomId: targetRoom });
+      return;
     }
+    socket.to(targetRoom).emit("sync-board-items", {
+      roomId: targetRoom,
+      items: result.items,
+    });
   });
 
   // EVENT 7: Clear canvas event (Scoped strictly to the current room)
   socket.on("clear-canvas", (data) => {
     const targetRoom = (data && data.roomId) || currentRoomId;
     if (targetRoom) {
-      socket.to(targetRoom).emit("clear-canvas");
+      const roomState = getOrCreateRoomState(targetRoom);
+      if (roomState) {
+        roomState.canvasBaseImage = null;
+        roomState.canvasOps = [];
+        roomState.boardItems = [];
+        roomState.hasState = true;
+      }
+      socket.to(targetRoom).emit("clear-canvas", { roomId: targetRoom });
     }
   });
 
@@ -443,21 +626,27 @@ io.on("connection", (socket) => {
   socket.on("disconnect", () => {
     console.log(`[Socket Disconnected] Client ID: ${socket.id}`);
     if (currentRoomId) {
-      clearExplainerIfOwner(socket.id, currentRoomId);
-      socket.to(currentRoomId).emit("cursor-leave", { userId: socket.id });
-      // Clean up room occupant count
+      const leftRoomId = currentRoomId;
+      clearExplainerIfOwner(socket.id, leftRoomId);
+      socket.to(leftRoomId).emit("cursor-leave", { userId: socket.id });
+      // Clean up room occupant count & schedule idle room cleanup
       setTimeout(() => {
-        broadcastRoomUserCount(currentRoomId);
+        broadcastRoomUserCount(leftRoomId);
+        scheduleRoomCleanupIfEmpty(leftRoomId);
       }, 100);
     }
   });
 });
 
-// 8. Start server listener
-server.listen(PORT, () => {
-  console.log(`===============================================`);
-  console.log(`🚀 CollabFlow Backend running at http://localhost:${PORT}`);
-  console.log(`📡 Socket.io ready for multi-tenant collaboration`);
-  console.log(`✨ AI Board Explainer route active at /api/explain-board`);
-  console.log(`===============================================`);
-});
+// 8. Start server listener when run directly (allows automated Socket.io tests to import server/io cleanly)
+if (require.main === module) {
+  server.listen(PORT, () => {
+    console.log(`===============================================`);
+    console.log(`🚀 CollabFlow Backend running at http://localhost:${PORT}`);
+    console.log(`📡 Socket.io ready for multi-tenant collaboration`);
+    console.log(`✨ AI Board Explainer route active at /api/explain-board`);
+    console.log(`===============================================`);
+  });
+}
+
+module.exports = { app, server, io, roomStates, roomExplainers };

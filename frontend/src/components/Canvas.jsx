@@ -16,6 +16,7 @@ import {
   ChevronUp,
   Crosshair,
   Image as ImageIcon,
+  FolderOpen,
   FileText,
   ZoomIn,
   ZoomOut,
@@ -51,8 +52,24 @@ import {
   fitItemToViewport,
   findMediaItemAtPoint,
 } from "../utils/mediaGeometry";
+import {
+  TEXT_EXTENSIONS,
+  classifySupportedFile,
+  compressImageFile,
+  createMediaId,
+  prepareFolderEntries,
+  resolveDroppedEntries,
+  snapshotDroppedItems,
+} from "../utils/fileProcessor";
+import {
+  fitIncomingBoardItems,
+  mergeUnsyncedBoardItems,
+  prepareOutboundBoardItems,
+  recordKnownAssetsFromItems,
+} from "../utils/mediaSync";
 
 const NOTE_ONLY_SET = new Set(["note"]);
+const PDF_ONLY_SET = new Set(["pdf"]);
 
 const cloneBoardItems = (items) =>
   Array.isArray(items)
@@ -89,22 +106,6 @@ const SHAPE_OPTIONS = [
 ];
 
 const SHAPE_IDS = SHAPE_OPTIONS.map((shape) => shape.id);
-
-const TEXT_EXTENSIONS = new Set([
-  "txt",
-  "md",
-  "csv",
-  "json",
-  "js",
-  "jsx",
-  "ts",
-  "py",
-  "java",
-  "cpp",
-  "c",
-  "html",
-  "css",
-]);
 
 function wrapTextLines(ctx, text, maxWidth) {
   const words = text.split(/\s+/);
@@ -309,11 +310,14 @@ export default function Canvas({
   const ctxRef = useRef(null);
   const laserCtxRef = useRef(null);
   const fileInputRef = useRef(null);
+  const folderInputRef = useRef(null);
   const shapesMenuRef = useRef(null);
   const shapesPopupRef = useRef(null);
   const bottomToolbarRef = useRef(null);
   const socketRef = useRef(socket);
   socketRef.current = socket;
+  const roomIdRef = useRef(roomId);
+  roomIdRef.current = roomId;
 
   const isDrawing = useRef(false);
   const lastCoords = useRef({ x: 0, y: 0 });
@@ -379,6 +383,9 @@ export default function Canvas({
   const pdfPageCacheRef = useRef({}); // { [`${itemId}:${page}`]: { src, aspectWidth, aspectHeight } }
   const pdfInFlightRef = useRef({}); // Deduplicate concurrent renders of the same page
   const latestPdfRequestRef = useRef({}); // { [itemId]: targetPage } to drop stale async renders
+  const knownAssetKeysRef = useRef(new Set());
+  const pendingBoardSyncRef = useRef(false);
+  const localFolderFilesRef = useRef({}); // { [folderEntryId]: File } for multi-page local PDF viewing
   const [isPdfLoading, setIsPdfLoading] = useState(false);
   const [uploadError, setUploadError] = useState(null);
 
@@ -469,7 +476,7 @@ export default function Canvas({
 
   // Broadcast updated movable media items to room peers & record Replay timeline snapshot
   const commitBoardItemsSync = useCallback(
-    (itemsOverride = null, { recordReplay = true } = {}) => {
+    (itemsOverride = null, { recordReplay = true, forceFull = false } = {}) => {
       const itemsToSync = itemsOverride || boardItemsRef.current;
       if (recordReplay) {
         actionLog.current.push({
@@ -478,11 +485,27 @@ export default function Canvas({
         });
         setCanReplay(true);
       }
-      if (socket && socket.connected) {
-        socket.emit("sync-board-items", { roomId, items: itemsToSync });
+      const activeSocket = socketRef.current;
+      const activeRoomId = roomIdRef.current;
+      if (forceFull) {
+        knownAssetKeysRef.current.clear();
+      }
+      if (activeSocket && activeSocket.connected && activeRoomId) {
+        const { payloadItems, commitSentKeys } = prepareOutboundBoardItems(
+          knownAssetKeysRef.current,
+          itemsToSync
+        );
+        activeSocket.emit("sync-board-items", {
+          roomId: activeRoomId,
+          items: payloadItems,
+        });
+        commitSentKeys();
+        pendingBoardSyncRef.current = false;
+      } else {
+        pendingBoardSyncRef.current = true;
       }
     },
-    [socket, roomId]
+    []
   );
 
   // Update a single media item cleanly (optionally broadcasting right away)
@@ -698,10 +721,12 @@ export default function Canvas({
 
   const broadcastCanvasState = useCallback(() => {
     const canvas = canvasRef.current;
-    if (!canvas || !socket || !socket.connected) return;
+    const activeSocket = socketRef.current;
+    const activeRoomId = roomIdRef.current;
+    if (!canvas || !activeSocket || !activeSocket.connected || !activeRoomId) return;
     const imageBase64 = canvas.toDataURL("image/png");
-    socket.emit("sync-canvas-state", { roomId, imageBase64 });
-  }, [socket, roomId]);
+    activeSocket.emit("sync-canvas-state", { roomId: activeRoomId, imageBase64 });
+  }, []);
 
   const triggerLaserAnimation = useCallback(() => {
     if (isLaserLoopRunning.current) return;
@@ -895,6 +920,9 @@ export default function Canvas({
     pdfPageCacheRef.current = {};
     pdfInFlightRef.current = {};
     latestPdfRequestRef.current = {};
+    knownAssetKeysRef.current = new Set();
+    pendingBoardSyncRef.current = false;
+    localFolderFilesRef.current = {};
     if (wheelSyncTimerRef.current) {
       clearTimeout(wheelSyncTimerRef.current);
       wheelSyncTimerRef.current = null;
@@ -1183,7 +1211,8 @@ export default function Canvas({
       triggerLaserAnimation();
     };
 
-    const handleRemoteClear = () => {
+    const handleRemoteClear = ({ roomId: incomingRoomId } = {}) => {
+      if (incomingRoomId && incomingRoomId !== roomIdRef.current) return;
       clearCanvasLocally();
       boardItemsRef.current = [];
       setBoardItems([]);
@@ -1197,13 +1226,16 @@ export default function Canvas({
       setCanRedo(false);
     };
 
-    const handleRemoteSyncState = ({ imageBase64 }) => {
+    const handleRemoteSyncState = ({ roomId: incomingRoomId, imageBase64 } = {}) => {
+      if (incomingRoomId && incomingRoomId !== roomIdRef.current) return;
+      if (!imageBase64) return;
       const canvas = canvasRef.current;
       const ctx = ctxRef.current;
       if (!canvas || !ctx) return;
 
       const img = new Image();
       img.onload = () => {
+        if (incomingRoomId && incomingRoomId !== roomIdRef.current) return;
         ctx.save();
         ctx.setTransform(1, 0, 0, 1, 0, 0);
         ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -1220,15 +1252,136 @@ export default function Canvas({
       img.src = imageBase64;
     };
 
-    const handleRemoteSyncBoardItems = ({ items }) => {
+    const applyIncomingBoardItems = (items) => {
+      if (!Array.isArray(items)) return [];
+      recordKnownAssetsFromItems(knownAssetKeysRef.current, items);
+      const fitted = fitIncomingBoardItems(
+        items,
+        window.innerWidth,
+        window.innerHeight,
+        fitItemToViewport
+      );
+      boardItemsRef.current = fitted;
+      setBoardItems(fitted);
+      setSelectedItemId((prev) =>
+        fitted.some((it) => it.id === prev)
+          ? prev
+          : fitted[fitted.length - 1]?.id || null
+      );
+      return fitted;
+    };
+
+    const handleRemoteSyncBoardItems = ({ roomId: incomingRoomId, items } = {}) => {
+      if (incomingRoomId && incomingRoomId !== roomIdRef.current) return;
       if (!Array.isArray(items)) return;
-      boardItemsRef.current = items;
-      setBoardItems(items);
+      const fitted = applyIncomingBoardItems(items);
       actionLog.current.push({
         kind: "board-items",
-        items: cloneBoardItems(items),
+        items: cloneBoardItems(fitted),
       });
-      if (items.length > 0) setCanReplay(true);
+      if (fitted.length > 0) setCanReplay(true);
+    };
+
+    const replayCanvasOpsOnBoard = (ops = []) => {
+      const ctx = ctxRef.current;
+      if (!ctx || !Array.isArray(ops) || ops.length === 0) return;
+      for (const entry of ops) {
+        if (!entry || !entry.data) continue;
+        if (entry.kind === "line") {
+          drawLine(entry.data);
+          actionLog.current.push({ kind: "line", ...entry.data });
+        } else if (entry.kind === "shape") {
+          renderShape(ctx, entry.data);
+          actionLog.current.push({ kind: "shape", ...entry.data });
+        } else if (entry.kind === "text") {
+          renderText(ctx, entry.data);
+          actionLog.current.push({ kind: "text", ...entry.data });
+        } else if (entry.kind === "note") {
+          renderNote(ctx, entry.data);
+          actionLog.current.push({ kind: "note", ...entry.data });
+        }
+      }
+      setCanReplay(true);
+    };
+
+    const handleRoomState = (data) => {
+      if (!data || (data.roomId && data.roomId !== roomIdRef.current)) return;
+
+      knownAssetKeysRef.current.clear();
+
+      if (!data.hasState) {
+        if (pendingBoardSyncRef.current || boardItemsRef.current.length > 0) {
+          commitBoardItemsSync(boardItemsRef.current, {
+            recordReplay: false,
+            forceFull: true,
+          });
+        }
+        if (actionLog.current.length > 0) {
+          broadcastCanvasState();
+        }
+        return;
+      }
+
+      const serverItems = Array.isArray(data.boardItems) ? data.boardItems : [];
+      let mergedItems = serverItems;
+      const hadPending = pendingBoardSyncRef.current && boardItemsRef.current.length > 0;
+      if (hadPending) {
+        mergedItems = mergeUnsyncedBoardItems(serverItems, boardItemsRef.current);
+        pendingBoardSyncRef.current = false;
+      }
+
+      const fitted = applyIncomingBoardItems(mergedItems);
+      if (hadPending) {
+        commitBoardItemsSync(fitted, { recordReplay: false, forceFull: true });
+      }
+      if (fitted.length > 0) {
+        actionLog.current.push({
+          kind: "board-items",
+          items: cloneBoardItems(fitted),
+        });
+        setCanReplay(true);
+      }
+
+      const ops = Array.isArray(data.canvasOps) ? data.canvasOps : [];
+      const finishRestore = () => {
+        replayCanvasOpsOnBoard(ops);
+        const entry = createHistoryEntry(fitted);
+        if (entry) {
+          undoStack.current = [entry];
+          redoStack.current = [];
+          setCanUndo(false);
+          setCanRedo(false);
+        }
+      };
+
+      if (data.canvasBaseImage) {
+        const expectedRoom = data.roomId;
+        const img = new Image();
+        img.onload = () => {
+          if (expectedRoom && expectedRoom !== roomIdRef.current) return;
+          const canvas = canvasRef.current;
+          const ctx = ctxRef.current;
+          if (!canvas || !ctx) return;
+          ctx.save();
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+          ctx.drawImage(img, 0, 0);
+          ctx.restore();
+          finishRestore();
+        };
+        img.src = data.canvasBaseImage;
+      } else {
+        clearCanvasLocally();
+        finishRestore();
+      }
+    };
+
+    const handleRequestFullBoardItems = ({ roomId: incomingRoomId } = {}) => {
+      if (incomingRoomId && incomingRoomId !== roomIdRef.current) return;
+      commitBoardItemsSync(boardItemsRef.current, {
+        recordReplay: false,
+        forceFull: true,
+      });
     };
 
     const handleRemoteCursorMove = ({ userId, x, y, username, color: cursorColor }) => {
@@ -1295,6 +1448,8 @@ export default function Canvas({
     socket.on("clear-canvas", handleRemoteClear);
     socket.on("sync-canvas-state", handleRemoteSyncState);
     socket.on("sync-board-items", handleRemoteSyncBoardItems);
+    socket.on("room-state", handleRoomState);
+    socket.on("request-full-board-items", handleRequestFullBoardItems);
     socket.on("cursor-move", handleRemoteCursorMove);
     socket.on("cursor-leave", handleRemoteCursorLeave);
     socket.on("cursor-reaction", handleRemoteReaction);
@@ -1308,11 +1463,22 @@ export default function Canvas({
       socket.off("clear-canvas", handleRemoteClear);
       socket.off("sync-canvas-state", handleRemoteSyncState);
       socket.off("sync-board-items", handleRemoteSyncBoardItems);
+      socket.off("room-state", handleRoomState);
+      socket.off("request-full-board-items", handleRequestFullBoardItems);
       socket.off("cursor-move", handleRemoteCursorMove);
       socket.off("cursor-leave", handleRemoteCursorLeave);
       socket.off("cursor-reaction", handleRemoteReaction);
     };
-  }, [socket, drawLine, saveSnapshot, clearCanvasLocally, triggerLaserAnimation]);
+  }, [
+    socket,
+    drawLine,
+    saveSnapshot,
+    clearCanvasLocally,
+    triggerLaserAnimation,
+    createHistoryEntry,
+    commitBoardItemsSync,
+    broadcastCanvasState,
+  ]);
 
   // Send a Quick Cursor Reaction Bubble locally & across the Socket room (3s auto-fade)
   const sendReactionBubble = useCallback(
@@ -2079,56 +2245,67 @@ export default function Canvas({
     commitBoardItemsSync(restoredItems);
   }, [broadcastCanvasState, commitBoardItemsSync]);
 
-  // Add a newly uploaded Image onto movable BoardMediaLayer (preserves all drawings!)
+  // Add a newly uploaded Image onto movable BoardMediaLayer (compressed safely for fast multi-user sync)
   const addImageItem = useCallback(
-    (file) => {
+    async (file, extraMeta = {}) => {
       if (!file) return;
-      const reader = new FileReader();
-      reader.onload = (event) => {
-        const dataUrl = event.target?.result;
-        if (!dataUrl) return;
-        const img = new Image();
-        img.onload = () => {
-          const maxW = Math.max(260, window.innerWidth * 0.45);
-          const maxH = Math.max(200, window.innerHeight * 0.45);
-          const ratio = Math.min(maxW / img.width, maxH / img.height, 1);
-          const drawW = Math.round(img.width * ratio);
-          const drawH = Math.round(img.height * ratio);
+      setUploadError(null);
+      try {
+        const compressed = await compressImageFile(file);
+        const maxW = Math.max(220, window.innerWidth * 0.45);
+        const maxH = Math.max(180, window.innerHeight * 0.45);
+        const ratio = Math.min(maxW / compressed.width, maxH / compressed.height, 1);
+        const drawW = Math.max(140, Math.round(compressed.width * ratio));
+        const drawH = Math.max(110, Math.round(compressed.height * ratio));
 
-          // Slightly stagger subsequent uploads so multiple images don't stack identically
-          const offset = (boardItemsRef.current.length % 4) * 24;
-          const posX = Math.round((window.innerWidth - drawW) / 2 + offset);
-          const posY = Math.round(Math.max(120, (window.innerHeight - drawH) / 2 + offset));
+        // Slightly stagger subsequent uploads so multiple images don't stack identically
+        const offset = (boardItemsRef.current.length % 4) * 24;
+        const posX = Math.max(
+          8,
+          Math.min(
+            Math.round((window.innerWidth - drawW) / 2 + offset),
+            Math.max(8, window.innerWidth - drawW - 8)
+          )
+        );
+        const posY = Math.max(
+          72,
+          Math.min(
+            Math.round((window.innerHeight - drawH) / 2 + offset),
+            Math.max(72, window.innerHeight - drawH - 76)
+          )
+        );
 
-          const aspectRatio = img.width / Math.max(1, img.height);
-          const newItem = {
-            id: `img-${Date.now()}`,
-            kind: "image",
-            title: file.name || "Image.png",
-            src: dataUrl,
-            x: posX,
-            y: posY,
-            width: drawW,
-            height: drawH,
-            baseWidth: drawW,
-            baseHeight: drawH,
-            aspectRatio,
-            contentZoom: 1,
-            scrollX: 0,
-            scrollY: 0,
-          };
-
-          const next = [...boardItemsRef.current, newItem];
-          boardItemsRef.current = next;
-          setBoardItems(next);
-          setSelectedItemId(newItem.id);
-          commitBoardItemsSync(next);
-          saveSnapshot(next);
-          setTool((prev) => (prev === "move" ? "pen" : prev));
+        const newItem = {
+          id: createMediaId("img"),
+          kind: "image",
+          title: file.name || "Image.png",
+          src: compressed.src,
+          x: posX,
+          y: posY,
+          width: drawW,
+          height: drawH,
+          baseWidth: drawW,
+          baseHeight: drawH,
+          aspectRatio: compressed.aspectRatio,
+          contentZoom: 1,
+          scrollX: 0,
+          scrollY: 0,
+          ...extraMeta,
         };
-        img.src = dataUrl;
-      };
-      reader.readAsDataURL(file);
+
+        const next = [...boardItemsRef.current, newItem];
+        boardItemsRef.current = next;
+        setBoardItems(next);
+        setSelectedItemId(newItem.id);
+        commitBoardItemsSync(next);
+        saveSnapshotRef.current?.(next);
+        if (!extraMeta.keepCurrentTool) {
+          setTool((prev) => (prev === "move" ? "pen" : prev));
+        }
+      } catch (err) {
+        console.error("[Image Upload Error]", err);
+        setUploadError("Could not open that image file. Please try another format.");
+      }
     },
     [commitBoardItemsSync]
   );
@@ -2212,33 +2389,46 @@ export default function Canvas({
   );
 
   const handlePdfUpload = useCallback(
-    async (file) => {
+    async (file, extraMeta = {}) => {
       if (!file) return;
       setIsPdfLoading(true);
       setUploadError(null);
       try {
         const buffer = await file.arrayBuffer();
         const doc = await pdfjsLib.getDocument({ data: buffer }).promise;
-        const itemId = `pdf-${Date.now()}`;
+        const itemId = createMediaId("pdf");
         pdfDocsMapRef.current[itemId] = doc;
         latestPdfRequestRef.current[itemId] = 1;
 
         const rendered = await renderPdfPageToDataUrl(itemId, doc, 1);
         const aspectRatio = rendered.aspectWidth / Math.max(1, rendered.aspectHeight);
 
-        const maxW = Math.max(320, window.innerWidth * 0.56);
-        const maxH = Math.max(240, window.innerHeight * 0.58);
+        const maxW = Math.max(260, window.innerWidth * 0.56);
+        const maxH = Math.max(220, window.innerHeight * 0.58);
         const ratio = Math.min(maxW / rendered.aspectWidth, maxH / rendered.aspectHeight);
         const drawW = Math.round(rendered.aspectWidth * ratio);
         const drawH = Math.max(120, Math.round(drawW / aspectRatio));
 
+        const offset = (boardItemsRef.current.length % 4) * 20;
         const newItem = {
           id: itemId,
           kind: "pdf",
           title: file.name,
           src: rendered.src,
-          x: Math.round((window.innerWidth - drawW) / 2),
-          y: Math.round(Math.max(120, (window.innerHeight - drawH) / 2)),
+          x: Math.max(
+            8,
+            Math.min(
+              Math.round((window.innerWidth - drawW) / 2 + offset),
+              Math.max(8, window.innerWidth - drawW - 8)
+            )
+          ),
+          y: Math.max(
+            72,
+            Math.min(
+              Math.round((window.innerHeight - drawH) / 2 + offset),
+              Math.max(72, window.innerHeight - drawH - 76)
+            )
+          ),
           width: drawW,
           height: drawH,
           baseWidth: drawW,
@@ -2249,6 +2439,7 @@ export default function Canvas({
           scrollY: 0,
           currentPage: 1,
           totalPages: doc.numPages,
+          ...extraMeta,
         };
 
         const next = [...boardItemsRef.current, newItem];
@@ -2256,9 +2447,11 @@ export default function Canvas({
         setBoardItems(next);
         setSelectedItemId(itemId);
         commitBoardItemsSync(next);
-        saveSnapshot(next);
+        saveSnapshotRef.current?.(next);
         prefetchPdfNeighbors(itemId, doc, 1);
-        setTool((prev) => (prev === "move" ? "pen" : prev));
+        if (!extraMeta.keepCurrentTool) {
+          setTool((prev) => (prev === "move" ? "pen" : prev));
+        }
       } catch (err) {
         console.error("[PDF Load Error]", err);
         setUploadError("Failed to open PDF file. Ensure it is not password-protected.");
@@ -2347,7 +2540,7 @@ export default function Canvas({
 
   // Parse Microsoft Word (.docx) or plain text/code notes into a movable Document Card
   const addDocumentItem = useCallback(
-    async (file, isDocx = false) => {
+    async (file, isDocx = false, extraMeta = {}) => {
       if (!file) return;
       setUploadError(null);
       try {
@@ -2365,23 +2558,36 @@ export default function Canvas({
           return;
         }
 
-        const docW = Math.min(440, Math.round(window.innerWidth * 0.38));
-        const docH = Math.min(380, Math.round(window.innerHeight * 0.48));
+        const docW = Math.min(440, Math.max(240, Math.round(window.innerWidth * 0.38)));
+        const docH = Math.min(380, Math.max(200, Math.round(window.innerHeight * 0.48)));
         const offset = (boardItemsRef.current.length % 4) * 24;
 
         const newItem = {
-          id: `doc-${Date.now()}`,
+          id: createMediaId("doc"),
           kind: "doc",
           title: file.name,
           plainText: extractedText.slice(0, 6000),
-          x: Math.round((window.innerWidth - docW) / 2 + offset),
-          y: Math.round(Math.max(120, (window.innerHeight - docH) / 2 + offset)),
+          x: Math.max(
+            8,
+            Math.min(
+              Math.round((window.innerWidth - docW) / 2 + offset),
+              Math.max(8, window.innerWidth - docW - 8)
+            )
+          ),
+          y: Math.max(
+            72,
+            Math.min(
+              Math.round((window.innerHeight - docH) / 2 + offset),
+              Math.max(72, window.innerHeight - docH - 76)
+            )
+          ),
           width: docW,
           height: docH,
           contentZoom: 1,
           scrollX: 0,
           scrollY: 0,
           fontScale: 1,
+          ...extraMeta,
         };
 
         const next = [...boardItemsRef.current, newItem];
@@ -2389,8 +2595,10 @@ export default function Canvas({
         setBoardItems(next);
         setSelectedItemId(newItem.id);
         commitBoardItemsSync(next);
-        saveSnapshot(next);
-        setTool((prev) => (prev === "move" ? "pen" : prev));
+        saveSnapshotRef.current?.(next);
+        if (!extraMeta.keepCurrentTool) {
+          setTool((prev) => (prev === "move" ? "pen" : prev));
+        }
       } catch (err) {
         console.error("[Document Import Error]", err);
         setUploadError(
@@ -2403,43 +2611,273 @@ export default function Canvas({
     [commitBoardItemsSync]
   );
 
+  // Open an entire picked or dropped Folder onto a shared synced Folder Card
+  const addFolderItem = useCallback(
+    async (filesWithPaths, folderName = "Shared Folder") => {
+      if (!Array.isArray(filesWithPaths) || filesWithPaths.length === 0) {
+        setUploadError("Selected folder has no files.");
+        return;
+      }
+
+      setIsPdfLoading(true);
+      setUploadError(null);
+      try {
+        const extractDocxText = async (f) => {
+          const buffer = await f.arrayBuffer();
+          const res = await mammoth.extractRawText({ arrayBuffer: buffer });
+          return res.value || "";
+        };
+
+        const renderPdfPreview = async (f) => {
+          const buffer = await f.arrayBuffer();
+          const doc = await pdfjsLib.getDocument({ data: buffer }).promise;
+          const page = await doc.getPage(1);
+          const baseViewport = page.getViewport({ scale: 1 });
+          const renderScale = Math.min(
+            1.6,
+            1500 / Math.max(baseViewport.width || 1, baseViewport.height || 1)
+          );
+          const viewport = page.getViewport({ scale: renderScale });
+          const offCanvas = document.createElement("canvas");
+          offCanvas.width = Math.max(1, Math.floor(viewport.width));
+          offCanvas.height = Math.max(1, Math.floor(viewport.height));
+          const offCtx = offCanvas.getContext("2d", { alpha: false });
+          offCtx.fillStyle = "#ffffff";
+          offCtx.fillRect(0, 0, offCanvas.width, offCanvas.height);
+          await page.render({ canvasContext: offCtx, viewport }).promise;
+          const src = offCanvas.toDataURL("image/webp", 0.85);
+          const aspectRatio = offCanvas.width / Math.max(1, offCanvas.height);
+          await doc.destroy?.();
+          return { src, aspectRatio, totalPages: doc.numPages };
+        };
+
+        const {
+          entries,
+          rawFileMap,
+          skippedUnsupported,
+          skippedOverflow,
+        } = await prepareFolderEntries(filesWithPaths, {
+          extractDocxText,
+          renderPdfPreview,
+        });
+
+        if (entries.length === 0) {
+          setUploadError(
+            "No supported images, PDFs, Word (.docx), or text/code files found in that folder."
+          );
+          return;
+        }
+
+        Object.assign(localFolderFilesRef.current, rawFileMap);
+
+        const folderW = Math.min(360, Math.max(240, window.innerWidth - 32));
+        const folderH = Math.min(380, Math.max(220, window.innerHeight - 180));
+        const offset = (boardItemsRef.current.length % 4) * 24;
+
+        const newFolderItem = {
+          id: createMediaId("folder"),
+          kind: "folder",
+          title: folderName || "Shared Folder",
+          files: entries,
+          skippedUnsupported,
+          skippedOverflow,
+          x: Math.max(
+            12,
+            Math.min(
+              Math.round((window.innerWidth - folderW) / 2 + offset),
+              Math.max(12, window.innerWidth - folderW - 12)
+            )
+          ),
+          y: Math.max(
+            76,
+            Math.min(
+              Math.round((window.innerHeight - folderH) / 2 + offset),
+              Math.max(76, window.innerHeight - folderH - 80)
+            )
+          ),
+          width: folderW,
+          height: folderH,
+          contentZoom: 1,
+          scrollX: 0,
+          scrollY: 0,
+        };
+
+        const next = [...boardItemsRef.current, newFolderItem];
+        boardItemsRef.current = next;
+        setBoardItems(next);
+        setSelectedItemId(newFolderItem.id);
+        commitBoardItemsSync(next);
+        saveSnapshotRef.current?.(next);
+        setTool("move");
+      } catch (err) {
+        console.error("[Folder Import Error]", err);
+        setUploadError("Could not open folder on the whiteboard.");
+      } finally {
+        setIsPdfLoading(false);
+      }
+    },
+    [commitBoardItemsSync]
+  );
+
+  // Clicking a file inside any Shared Folder card opens & syncs it across all users' screens
+  const handleOpenFolderFile = useCallback(
+    async (folderItem, entry) => {
+      if (!folderItem || !entry) return;
+      const folderFileKey = `${folderItem.id}:${entry.id}`;
+      const existing = boardItemsRef.current.find(
+        (it) => it.folderFileKey === folderFileKey
+      );
+      if (existing) {
+        setSelectedItemId(existing.id);
+        return;
+      }
+
+      if (entry.kind === "pdf" && localFolderFilesRef.current[entry.id]) {
+        await handlePdfUpload(localFolderFilesRef.current[entry.id], {
+          folderFileKey,
+          keepCurrentTool: true,
+        });
+        return;
+      }
+
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const offset = ((boardItemsRef.current.length % 4) + 1) * 20;
+      const preferredX =
+        folderItem.x + folderItem.width + 20 < vw - 220
+          ? folderItem.x + folderItem.width + 20
+          : Math.max(12, Math.round(vw / 2 - 180 + offset));
+
+      let openedItem = null;
+      if (entry.kind === "image" || entry.kind === "pdf") {
+        const aspect = entry.aspectRatio || (entry.kind === "pdf" ? 0.7727 : 1.33);
+        const maxW = Math.min(480, Math.max(220, Math.round(vw * 0.44)));
+        const maxH = Math.min(460, Math.max(180, Math.round(vh * 0.52)));
+        let drawW = maxW;
+        let drawH = Math.round(drawW / Math.max(0.2, aspect));
+        if (drawH > maxH) {
+          drawH = maxH;
+          drawW = Math.max(160, Math.round(drawH * aspect));
+        }
+        const safeX = Math.max(8, Math.min(preferredX, Math.max(8, vw - drawW - 12)));
+        const safeY = Math.max(
+          72,
+          Math.min(folderItem.y + 12, Math.max(72, vh - drawH - 80))
+        );
+        openedItem = {
+          id: createMediaId(entry.kind === "pdf" ? "pdf" : "img"),
+          kind: entry.kind,
+          title: entry.name || "Shared File",
+          src: entry.src,
+          x: safeX,
+          y: safeY,
+          width: drawW,
+          height: drawH,
+          baseWidth: drawW,
+          baseHeight: drawH,
+          aspectRatio: aspect,
+          contentZoom: 1,
+          scrollX: 0,
+          scrollY: 0,
+          folderFileKey,
+          ...(entry.kind === "pdf"
+            ? { currentPage: 1, totalPages: entry.totalPages || 1 }
+            : {}),
+        };
+      } else if (entry.kind === "doc") {
+        const docW = Math.min(420, Math.max(220, Math.round(vw * 0.38)));
+        const docH = Math.min(360, Math.max(180, Math.round(vh * 0.46)));
+        const safeX = Math.max(8, Math.min(preferredX, Math.max(8, vw - docW - 12)));
+        const safeY = Math.max(
+          72,
+          Math.min(folderItem.y + 12, Math.max(72, vh - docH - 80))
+        );
+        openedItem = {
+          id: createMediaId("doc"),
+          kind: "doc",
+          title: entry.name || "Document",
+          plainText: entry.plainText || "",
+          x: safeX,
+          y: safeY,
+          width: docW,
+          height: docH,
+          contentZoom: 1,
+          scrollX: 0,
+          scrollY: 0,
+          fontScale: 1,
+          folderFileKey,
+        };
+      }
+
+      if (!openedItem) return;
+      const next = [...boardItemsRef.current, openedItem];
+      boardItemsRef.current = next;
+      setBoardItems(next);
+      setSelectedItemId(openedItem.id);
+      commitBoardItemsSync(next);
+      saveSnapshotRef.current?.(next);
+    },
+    [handlePdfUpload, commitBoardItemsSync]
+  );
+
   const processUploadedFile = useCallback(
-    (file) => {
+    async (file, extraMeta = {}) => {
       if (!file) return;
       setUploadError(null);
-      const ext = (file.name.split(".").pop() || "").toLowerCase();
+      const kind = classifySupportedFile(file);
 
-      if (file.type === "application/pdf" || ext === "pdf") {
-        handlePdfUpload(file);
-      } else if (
-        ext === "docx" ||
-        file.type ===
-          "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-      ) {
-        addDocumentItem(file, true);
-      } else if (file.type.startsWith("text/") || TEXT_EXTENSIONS.has(ext)) {
-        addDocumentItem(file, false);
-      } else if (file.type.startsWith("image/")) {
-        addImageItem(file);
+      if (kind === "pdf") {
+        await handlePdfUpload(file, extraMeta);
+      } else if (kind === "docx") {
+        await addDocumentItem(file, true, extraMeta);
+      } else if (kind === "text") {
+        await addDocumentItem(file, false, extraMeta);
+      } else if (kind === "image") {
+        await addImageItem(file, extraMeta);
       } else {
         setUploadError(
-          "Unsupported file. Supported: Images, PDF slides, Word (.docx), .txt, .md & code files."
+          "Unsupported file. Supported: Images, Folders, PDF slides, Word (.docx), .txt, .md & code files."
         );
       }
     },
     [handlePdfUpload, addDocumentItem, addImageItem]
   );
 
-  const handleFileUpload = (e) => {
-    const file = e.target.files?.[0];
-    if (file) processUploadedFile(file);
+  const handleFileUpload = async (e) => {
+    const files = Array.from(e.target.files || []);
     e.target.value = "";
+    for (const file of files) {
+      await processUploadedFile(file);
+    }
   };
 
-  const handleCanvasDrop = (e) => {
+  const handleFolderUpload = async (e) => {
+    const rawFiles = Array.from(e.target.files || []);
+    e.target.value = "";
+    if (rawFiles.length === 0) return;
+
+    const firstRel = rawFiles[0]?.webkitRelativePath || "";
+    const folderName = firstRel.split(/[\\/]/)[0] || "Shared Folder";
+    const filesWithPaths = rawFiles.map((file) => ({
+      file,
+      relativePath: file.webkitRelativePath || file.name,
+    }));
+    await addFolderItem(filesWithPaths, folderName);
+  };
+
+  const handleCanvasDrop = async (e) => {
     e.preventDefault();
-    const file = e.dataTransfer?.files?.[0];
-    if (file) processUploadedFile(file);
+    const droppedSnapshot = snapshotDroppedItems(e.dataTransfer);
+    const resolved = await resolveDroppedEntries(droppedSnapshot);
+    if (resolved.isFolder) {
+      await addFolderItem(resolved.files, resolved.folderName);
+      return;
+    }
+    for (const item of resolved.files) {
+      if (item?.file) {
+        await processUploadedFile(item.file);
+      }
+    }
   };
 
   // Global Clipboard Paste (Ctrl+V) adds pasted screenshots as movable items
@@ -2716,7 +3154,7 @@ export default function Canvas({
             : undefined
         }
       >
-        {/* Layer 1 (z-10): Movable, Aspect-Locked Resizable, Acrobat-Pannable PDF/Image/Doc/Sticky Note Cards */}
+        {/* Layer 1 (z-10): Movable, Aspect-Locked Resizable, Acrobat-Pannable PDF/Image/Folder/Doc/Sticky Note Cards */}
         <BoardMediaLayer
           ref={mediaLayerRef}
           items={boardItems}
@@ -2727,6 +3165,7 @@ export default function Canvas({
           onCommitSync={() => commitBoardItemsSync()}
           onRemoveItem={handleRemoveBoardItem}
           onPdfPageChange={handlePdfPageChange}
+          onOpenFolderFile={handleOpenFolderFile}
           onPanStateChange={handlePdfPanStateChange}
         />
 
@@ -2853,13 +3292,23 @@ export default function Canvas({
         </div>
       )}
 
-      {/* Hidden File Input (PDFs, Word .docx, Images, Text/Code Notes) */}
+      {/* Hidden File & Folder Inputs (Images, Folders, PDFs, Word .docx, Text/Code Notes) */}
       <input
         ref={fileInputRef}
         type="file"
-        accept="image/*,.pdf,.docx,.txt,.md,.csv,.json,.js,.jsx,.ts,.py,.java,.cpp,.c,.html,.css"
+        multiple
+        accept="image/*,.pdf,.docx,.txt,.md,.csv,.json,.js,.jsx,.ts,.tsx,.py,.java,.cpp,.c,.h,.html,.css,.yml,.yaml,.xml,.sql,.sh"
         className="hidden"
         onChange={handleFileUpload}
+      />
+      <input
+        ref={folderInputRef}
+        type="file"
+        webkitdirectory=""
+        directory=""
+        multiple
+        className="hidden"
+        onChange={handleFolderUpload}
       />
 
       {/* Explainer Self Glowing Blue Ring */}
@@ -2959,7 +3408,7 @@ export default function Canvas({
           style={{
             transform: `translate(calc(-50% + ${mediaBarOffset.x}px), ${mediaBarOffset.y}px)`,
           }}
-          className="absolute top-20 left-1/2 z-30 flex w-max max-w-[96vw] flex-col items-center gap-2 pointer-events-none"
+          className="absolute top-36 sm:top-28 lg:top-20 left-1/2 z-30 flex w-max max-w-[96vw] flex-col items-center gap-2 pointer-events-none"
         >
           {(activeMediaItem || isPdfLoading) && (
             <div
@@ -2969,13 +3418,17 @@ export default function Canvas({
             >
               <GripVertical className="h-3.5 w-3.5 text-slate-400 shrink-0 -ml-1" />
               <div className="flex items-center gap-1.5 pr-2 border-r border-slate-200">
-                <FileText className="h-4 w-4 text-indigo-600 shrink-0" />
+                {activeMediaItem?.kind === "folder" ? (
+                  <FolderOpen className="h-4 w-4 text-amber-600 shrink-0" />
+                ) : (
+                  <FileText className="h-4 w-4 text-indigo-600 shrink-0" />
+                )}
                 <span
                   className="max-w-[140px] truncate font-semibold text-slate-800"
                   title={activeMediaItem?.title}
                 >
                   {isPdfLoading && !activeMediaItem
-                    ? "Loading PDF..."
+                    ? "Loading file..."
                     : activeMediaItem?.title}
                 </span>
               </div>
@@ -3059,10 +3512,11 @@ export default function Canvas({
                 </div>
               )}
 
-              {/* Quick Scroll Inside Zoomed / Widened PDF or Word Doc (Works even in Pen mode) */}
+              {/* Quick Scroll Inside Zoomed / Widened PDF, Folder or Word Doc (Works even in Pen mode) */}
               {activeMediaItem &&
                 ((activeMediaItem.contentZoom || 1) > 1 ||
                   activeMediaItem.kind === "doc" ||
+                  activeMediaItem.kind === "folder" ||
                   (activeMediaItem.aspectRatio &&
                     activeMediaItem.width / Math.max(1, activeMediaItem.height) >
                       activeMediaItem.aspectRatio + 0.03)) && (
@@ -3103,7 +3557,13 @@ export default function Canvas({
                   }
                 >
                   <MousePointer2 className="h-3 w-3" />
-                  <span>{tool === "move" ? "Done Moving" : "Move"}</span>
+                  <span>
+                    {tool === "move"
+                      ? "Done Moving"
+                      : activeMediaItem.kind === "folder"
+                      ? "Browse Files"
+                      : "Move"}
+                  </span>
                 </button>
               )}
 
@@ -3460,7 +3920,7 @@ export default function Canvas({
           ))}
         </div>
 
-        {/* Files Upload (Images, PDF, Word .docx, Notes) & Grid Toggle */}
+        {/* Files & Folder Upload (Images, Folders, PDF, Word .docx, Notes) & Grid Toggle */}
         <div className="flex items-center gap-0.5 sm:gap-1 px-0.5 sm:px-1 lg:border-r border-slate-200">
           <button
             type="button"
@@ -3470,6 +3930,16 @@ export default function Canvas({
           >
             <ImageIcon className="h-4 w-4 text-indigo-600" />
             <span className="hidden 2xl:inline">Upload</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => folderInputRef.current?.click()}
+            className="flex items-center gap-1 rounded-xl px-2 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 hover:text-amber-600 transition"
+            title="Open & Share Folder of Images, PDFs, Docs & Code (or Drag-Drop Folder)"
+          >
+            <FolderOpen className="h-4 w-4 text-amber-600" />
+            <span className="hidden 2xl:inline">Folder</span>
           </button>
 
           <button

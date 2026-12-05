@@ -13,14 +13,17 @@ export const MAX_ZOOM = 3.0;
  */
 export function fitItemToViewport(item, viewportW = window.innerWidth, viewportH = window.innerHeight) {
   if (!item) return null;
-  if (item.kind === "doc" || item.kind === "note") {
+  if (item.kind === "doc" || item.kind === "note" || item.kind === "folder") {
     const isNote = item.kind === "note";
-    const minW = isNote ? 150 : 200;
-    const minH = isNote ? 110 : 140;
+    const isFolder = item.kind === "folder";
+    const minW = isFolder ? 240 : isNote ? 150 : 200;
+    const minH = isFolder ? 180 : isNote ? 110 : 140;
     const maxW = Math.max(minW + 20, viewportW - 24);
     const maxH = Math.max(minH + 20, viewportH - 140);
-    const width = Math.max(minW, Math.min(item.width || (isNote ? 210 : 400), maxW));
-    const height = Math.max(minH, Math.min(item.height || (isNote ? 145 : 340), maxH));
+    const defaultW = isFolder ? 340 : isNote ? 210 : 400;
+    const defaultH = isFolder ? 360 : isNote ? 145 : 340;
+    const width = Math.max(minW, Math.min(item.width || defaultW, maxW));
+    const height = Math.max(minH, Math.min(item.height || defaultH, maxH));
     const x = Math.max(8, Math.min(item.x ?? 20, Math.max(8, viewportW - width - 8)));
     const y = Math.max(64, Math.min(item.y ?? 120, Math.max(64, viewportH - height - 76)));
     return { x: Math.round(x), y: Math.round(y), width: Math.round(width), height: Math.round(height) };
@@ -75,7 +78,7 @@ export function computeZoomPatch(
   const nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Number(targetZoom.toFixed(3))));
   if (nextZoom === oldZoom) return null;
 
-  if (item.kind === "doc" || item.kind === "note") {
+  if (item.kind === "doc" || item.kind === "note" || item.kind === "folder") {
     return { contentZoom: nextZoom };
   }
 
